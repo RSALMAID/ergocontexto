@@ -9592,6 +9592,66 @@ document.addEventListener("click",e=>{
   if(b.dataset.t3==="ampliar"){TRI_TIT[el.dataset.t3t]=el.dataset.t3f;abrir3d(0,el.dataset.t3t,"",el._n||0);return}
   tri3dNivel(el,Number(b.dataset.t3));
 });
+/* FASE 28: importação de carga de AEPs (arquivo .json) para a conta que está logada.
+   Cria a estrutura (planta, áreas, postos, funções), as AEPs em rascunho e as ações em "não iniciada". Não duplica ao repetir. */
+function cargaCad(tc,nome,pai,extra){
+  const nb=normB(nome);
+  let r=regOf("cad").find(x=>x.d.tc===tc&&normB(x.d.nome||"")===nb&&(x.d.pai||"")===(pai||""));
+  if(r)return r;
+  r={id:rid(),tipo:"cad",d:Object.assign({tc,nome:String(nome).trim(),pai:pai||""},extra||{})};regGravar(r);return r;
+}
+function cargaImportar(j){
+  if(!j||!Array.isArray(j.aeps))throw new Error("Arquivo inválido: não encontrei a lista de AEPs.");
+  const av=j.avaliador||(perfil&&perfil.nome)||"";let nA=0,nAc=0,pul=0;
+  const pl=cargaCad("planta",j.planta||"Planta");
+  j.aeps.forEach(x=>{
+    if(regOf("aep").some(r=>r.d.cargaId===x.chave)){pul++;return}
+    const ar=cargaCad("area",x.area,pl.id,{nivel:"Área"});
+    const st=cargaCad("area",x.setor,ar.id,{nivel:"Área"});
+    const po=cargaCad("posto",x.posto,st.id);
+    cargaCad("gsts",x.funcao,st.id,{nExpostos:String(x.nExpostos||"")});
+    const r=novoReg("aep","");delete r.novo;const d=r.d;
+    d.cargaId=x.chave;d.postoId=po.id;d.data=x.data||d.data;d.avaliadores=av;d.status="rascunho";
+    d.funcoes=x.funcao+(x.ghe?" (GHE "+x.ghe+")":"");d.nExpostos=x.nExpostos||"";
+    d.f=Object.assign({},x.f);
+    const rk=(x.riscos||[]).map((k,i)=>(i+1)+") "+k.perigo+" ["+k.dimensao+"] — "+k.caract+" (P×G "+k.p+"×"+k.g+", risco "+k.classe+")").join("\n");
+    d.obs={prescrita:x.prescrita||"",
+      realizada:(x.realizada||"")+((x.nota||[]).length?"\n\n"+x.nota.join("\n"):"")+(rk?"\n\nRiscos identificados na avaliação:\n"+rk:""),
+      estrategias:x.estrategias||""};
+    regGravar(r);nA++;
+    (x.plano||[]).forEach(p=>{
+      const k=(x.riscos||[])[p.i]||{};
+      const a=novaAcao({origemId:r.id,postoId:po.id,problema:((k.perigo||"")+(k.caract?": "+k.caract:"")).slice(0,600),acao:p.acao,status:"proposta",responsavel:"",prioridade:k.classe==="Médio"?"2":k.classe==="Alto"?"3":"1"});
+      delete a.novo;regGravar(a);nAc++;
+    });
+  });
+  return {nA,nAc,pul};
+}
+function cargaCard(){
+  if(typeof pode==="function"&&!pode("criar"))return "";
+  return `<div class="card no-print"><div class="linha" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><div><b>Importar carga de AEPs</b><br><small class="mut">Carrega, nesta conta, as AEPs de um arquivo .json (estrutura, rascunhos da AEP e plano de ação). Não duplica o que já foi importado.</small></div><button type="button" class="btn sec peq" data-carga="abrir">Escolher arquivo…</button></div></div>`;
+}
+(function(){
+  if(!document.getElementById("cargaFile")){const i=document.createElement("input");i.type="file";i.id="cargaFile";i.hidden=true;i.accept=".json,application/json";document.body.appendChild(i)}
+  document.addEventListener("click",e=>{if(e.target.closest("[data-carga=abrir]")){const f=document.getElementById("cargaFile");if(f)f.click()}});
+  document.addEventListener("change",async e=>{
+    if(e.target.id!=="cargaFile")return;const f=e.target.files[0];e.target.value="";if(!f)return;
+    try{
+      const j=JSON.parse(await f.text());
+      const n=(j.aeps||[]).length;
+      if(!confirm("Importar "+n+" AEP(s) para esta conta?\nAs AEPs entram como rascunho e as ações como não iniciadas."))return;
+      const r=cargaImportar(j);
+      aviso("Importado: "+r.nA+" AEP(s), "+r.nAc+" ação(ões)"+(r.pul?"; "+r.pul+" já existia(m)":"")+".");
+      irPara("avaliar");
+    }catch(er){aviso("Não consegui importar: "+(er.message||er))}
+  });
+})();
+const _renderAEP54=renderAEP;
+renderAEP=function(){
+  _renderAEP54();
+  if(G.triagemOn||(G.ed&&G.ed.tipo==="aep"))return;
+  const r=$("#aepRoot");if(r&&!r.querySelector("[data-carga]"))r.insertAdjacentHTML("beforeend",cargaCard());
+};
 /* =====================================================================
    INÍCIO
    ===================================================================== */
