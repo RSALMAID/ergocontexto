@@ -9594,10 +9594,24 @@ document.addEventListener("click",e=>{
 });
 /* FASE 28: importação de carga de AEPs (arquivo .json) para a conta que está logada.
    Cria a estrutura (planta, áreas, postos, funções), as AEPs em rascunho e as ações em "não iniciada". Não duplica ao repetir. */
+function cargaVazio(v){
+  if(v===undefined||v===null||v==="")return true;
+  if(Array.isArray(v))return v.every(cargaVazio);
+  if(typeof v==="object")return Object.values(v).every(cargaVazio);
+  return false;
+}
+function cargaMescla(dst,src,forca){
+  Object.keys(src||{}).forEach(k=>{
+    const v=src[k];
+    if(v&&typeof v==="object"&&!Array.isArray(v)){if(!dst[k]||typeof dst[k]!=="object"||Array.isArray(dst[k]))dst[k]={};cargaMescla(dst[k],v,forca)}
+    else if(forca||cargaVazio(dst[k]))dst[k]=JSON.parse(JSON.stringify(v));
+  });
+  return dst;
+}
 function cargaCad(tc,nome,pai,extra){
   const nb=normB(nome);
   let r=regOf("cad").find(x=>x.d.tc===tc&&normB(x.d.nome||"")===nb&&(x.d.pai||"")===(pai||""));
-  if(r)return r;
+  if(r){if(extra){const ant=JSON.stringify(r.d);cargaMescla(r.d,extra);if(JSON.stringify(r.d)!==ant)regGravar(r)}return r}
   r={id:rid(),tipo:"cad",d:Object.assign({tc,nome:String(nome).trim(),pai:pai||""},extra||{})};regGravar(r);return r;
 }
 const cargaFile=x=>{const b=atob(x.dados.split(",")[1]),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return new File([u],x.nome,{type:"image/jpeg"})};
@@ -9605,51 +9619,76 @@ async function cargaFotos(x,regId,prog){
   const evs=[],porIdx={};
   for(let i=0;i<(x.fotos||[]).length;i++){
     prog&&prog(x.chave+": foto "+(i+1)+" de "+x.fotos.length);
-    const ev=await anexarEvidencia(cargaFile(x.fotos[i]),regId);ev.legenda=x.fotos[i].legenda||"";evs.push(ev);porIdx[i]=ev;
+    const ev=await anexarEvidencia(cargaFile(x.fotos[i]),regId);ev.legenda=x.fotos[i].legenda||"";if(x.fotos[i].fase)ev.fase=x.fotos[i].fase;evs.push(ev);porIdx[i]=ev;
   }
   return {evs,porIdx};
 }
+const cargaTxtRisco=k=>((k.perigo||"")+(k.caract?": "+k.caract:"")).slice(0,600);
+/* preenche (sem sobrescrever o que a pessoa já digitou) todos os campos da AEP a partir do arquivo */
+function cargaAplicarAEP(d,x,po,at,av){
+  d.postoId=po.id;if(at)d.atividadeId=at.id;
+  const base={cargaId:x.chave,data:x.data,avaliadores:av,turno:x.turno||"",funcoes:x.funcao+(x.ghe?" (GHE "+x.ghe+")":""),nExpostos:x.nExpostos||""};
+  Object.keys(base).forEach(k=>{if(cargaVazio(d[k]))d[k]=base[k]});
+  d.f=d.f||{};Object.keys(x.f||{}).forEach(k=>{if(d.f[k]===undefined||d.f[k]==="")d.f[k]=x.f[k]});
+  d.obs=d.obs||{};
+  if(cargaVazio(d.obs.prescrita))d.obs.prescrita=x.prescrita||"";
+  if(cargaVazio(d.obs.realizada)){
+    const rk=(x.riscos||[]).map((k,i)=>(i+1)+") "+k.perigo+" ["+k.dimensao+"] — "+k.caract+" (P×G "+k.p+"×"+k.g+", risco "+k.classe+")").join("\n");
+    d.obs.realizada=(x.realizada||"")+((x.nota||[]).length?"\n\n"+x.nota.join("\n"):"")+(rk?"\n\nRiscos identificados na avaliação:\n"+rk:"");
+  }
+  if(cargaVazio(d.obs.estrategias))d.obs.estrategias=x.estrategias||"";
+  cargaMescla(d,x.aep||{});
+}
+function cargaAplicarAcao(a,p,k,po,at,evid){
+  const nova=a.status==="proposta";
+  const v={problema:cargaTxtRisco(k),acao:p.acao,etapa:p.etapa||"",causa:p.causa||"",hier:p.hier!==undefined?String(p.hier):"",provisoria:p.provisoria||"",definitiva:p.definitiva||"",
+    prioridade:p.prioridade||"1",responsavel:p.responsavel||"",area:p.area||"",participantes:p.participantes||"",custo:p.custo||"",orcamento:p.orcamento||"",
+    prazo:p.prazo||a.prazo,dataPlan:p.dataPlan||"",justTreino:p.justTreino||"",postoId:po.id,atividadeId:at?at.id:""};
+  Object.keys(v).forEach(c=>{if(nova||cargaVazio(a[c]))a[c]=v[c]});
+  if(evid&&cargaVazio(a.evid))a.evid=[evid];
+}
 async function cargaImportar(j,prog){
   if(!j||!Array.isArray(j.aeps))throw new Error("Arquivo inválido: não encontrei a lista de AEPs.");
-  const av=j.avaliador||(perfil&&perfil.nome)||"";let nA=0,nAc=0,pul=0,nF=0,nAv=0,falhaFoto=0;
-  const pl=cargaCad("planta",j.planta||"Planta");
+  const av=j.avaliador||(perfil&&perfil.nome)||"";let nA=0,nAc=0,pul=0,nF=0,nAv=0,falhaFoto=0,nComp=0;
+  const x0=(j.aeps[0]&&j.aeps[0].cad)||{};
+  const pl=cargaCad("planta",j.planta||"Planta",undefined,x0.planta_extra);
   for(const x of j.aeps){
-    const exist=regOf("aep").find(r=>r.d.cargaId===x.chave);
+    const c=x.cad||{};
+    const ar=cargaCad("area",x.area,pl.id,Object.assign({nivel:"Área"},c.area||{}));
+    const st=cargaCad("area",x.setor,ar.id,Object.assign({nivel:"Área"},c.setor||{}));
+    const po=cargaCad("posto",x.posto,st.id,c.posto);
+    const at=c.atividade&&c.atividade.nome?cargaCad("atividade",c.atividade.nome,po.id,c.atividade):null;
+    cargaCad("gsts",x.funcao,st.id,Object.assign({nExpostos:String(x.nExpostos||"")},c.gsts||{}));
+    let exist=regOf("aep").find(r=>r.d.cargaId===x.chave),r,f={evs:[],porIdx:{}};
     if(exist){
-      pul++;
-      if(exist.d.status==="rascunho"&&av&&exist.d.avaliadores!==av){exist.d.avaliadores=av;regGravar(exist);nAv++}
-      if(x.fotos&&x.fotos.length&&!(exist.d.evid||[]).length){
-        try{
-          const f=await cargaFotos(x,exist.id,prog);exist.d.evid=f.evs;regGravar(exist);nF+=f.evs.length;
-          regOf("acao").filter(a=>a.d.origemId===exist.id&&!(a.d.evid||[]).length).forEach(a=>{
-            const k=(x.riscos||[]).findIndex(r=>a.d.problema&&a.d.problema.indexOf((r.perigo||"")+": "+(r.caract||"").slice(0,40))===0);
-            const rk=(x.riscos||[])[k];if(rk&&rk.foto!==undefined&&f.porIdx[rk.foto]){a.d.evid=[f.porIdx[rk.foto]];regGravar(a)}});
-        }catch(e){falhaFoto++}
+      pul++;r=exist;
+      if(r.d.status==="rascunho"){
+        if(av&&r.d.avaliadores!==av){r.d.avaliadores=av;nAv++}
+        cargaAplicarAEP(r.d,x,po,at,av);regGravar(r);nComp++;
       }
-      continue;
+      if(x.fotos&&x.fotos.length&&!(r.d.evid||[]).length){
+        try{f=await cargaFotos(x,r.id,prog);r.d.evid=f.evs;regGravar(r);nF+=f.evs.length}catch(e){falhaFoto++}
+      }else{
+        // fotos já existem: reaproveita pela ordem para ligar às ações
+        (r.d.evid||[]).forEach((ev,i)=>{f.porIdx[i]=ev});
+      }
+    }else{
+      r=novoReg("aep","");delete r.novo;r.d.status="rascunho";
+      cargaAplicarAEP(r.d,x,po,at,av);regGravar(r);nA++;
+      if(x.fotos&&x.fotos.length){try{f=await cargaFotos(x,r.id,prog);r.d.evid=f.evs;regGravar(r);nF+=f.evs.length}catch(e){falhaFoto++}}
     }
-    const ar=cargaCad("area",x.area,pl.id,{nivel:"Área"});
-    const st=cargaCad("area",x.setor,ar.id,{nivel:"Área"});
-    const po=cargaCad("posto",x.posto,st.id);
-    cargaCad("gsts",x.funcao,st.id,{nExpostos:String(x.nExpostos||"")});
-    const r=novoReg("aep","");delete r.novo;const d=r.d;
-    d.cargaId=x.chave;d.postoId=po.id;d.data=x.data||d.data;d.avaliadores=av;d.status="rascunho";
-    d.funcoes=x.funcao+(x.ghe?" (GHE "+x.ghe+")":"");d.nExpostos=x.nExpostos||"";
-    d.f=Object.assign({},x.f);
-    const rk=(x.riscos||[]).map((k,i)=>(i+1)+") "+k.perigo+" ["+k.dimensao+"] — "+k.caract+" (P×G "+k.p+"×"+k.g+", risco "+k.classe+")").join("\n");
-    d.obs={prescrita:x.prescrita||"",
-      realizada:(x.realizada||"")+((x.nota||[]).length?"\n\n"+x.nota.join("\n"):"")+(rk?"\n\nRiscos identificados na avaliação:\n"+rk:""),
-      estrategias:x.estrategias||""};
-    regGravar(r);nA++;
-    let f={evs:[],porIdx:{}};
-    if(x.fotos&&x.fotos.length){try{f=await cargaFotos(x,r.id,prog);d.evid=f.evs;regGravar(r);nF+=f.evs.length}catch(e){falhaFoto++}}
+    const acs=regOf("acao").filter(a=>a.d.origemId===r.id);
     (x.plano||[]).forEach(p=>{
       const k=(x.riscos||[])[p.i]||{};
-      const a=novaAcao({origemId:r.id,postoId:po.id,problema:((k.perigo||"")+(k.caract?": "+k.caract:"")).slice(0,600),acao:p.acao,status:"proposta",responsavel:"",prioridade:k.classe==="Médio"?"2":k.classe==="Alto"?"3":"1"});
-      delete a.novo;if(k.foto!==undefined&&f.porIdx[k.foto])a.d.evid=[f.porIdx[k.foto]];regGravar(a);nAc++;
+      const pref=(k.perigo||"")+": "+(k.caract||"").slice(0,40);
+      const ev=(k.foto!==undefined&&f.porIdx[k.foto])||null;
+      const ex=acs.find(a=>a.d.problema&&a.d.problema.indexOf(pref)===0);
+      if(ex){cargaAplicarAcao(ex.d,p,k,po,at,ev);regGravar(ex);nComp++;return}
+      const a=novaAcao({origemId:r.id,status:"proposta"});delete a.novo;
+      cargaAplicarAcao(a.d,p,k,po,at,ev);regGravar(a);nAc++;
     });
   }
-  return {nA,nAc,pul,nF,nAv,falhaFoto};
+  return {nA,nAc,pul,nF,nAv,falhaFoto,nComp};
 }
 function cargaCard(){
   if(typeof pode==="function"&&!pode("criar"))return "";
@@ -9667,7 +9706,7 @@ function cargaCard(){
       const n=(j.aeps||[]).length;
       if(!confirm("Importar "+n+" AEP(s) para esta conta?\nAs AEPs entram como rascunho e as ações como não iniciadas."))return;
       const r=await cargaImportar(j,t=>aviso("Importando… "+t));
-      aviso("Importado: "+r.nA+" AEP(s), "+r.nAc+" ação(ões), "+r.nF+" foto(s)"+(r.pul?"; "+r.pul+" já existia(m)":"")+(r.nAv?"; avaliador atualizado em "+r.nAv:"")+(r.falhaFoto?"; fotos não enviadas em "+r.falhaFoto+" (verifique a conexão e importe de novo)":"")+".");
+      aviso("Importado: "+r.nA+" AEP(s), "+r.nAc+" ação(ões), "+r.nF+" foto(s)"+(r.pul?"; "+r.pul+" já existia(m), completada(s) onde havia campos em branco":"")+(r.nAv?"; avaliador atualizado em "+r.nAv:"")+(r.falhaFoto?"; fotos não enviadas em "+r.falhaFoto+" (verifique a conexão e importe de novo)":"")+".");
       irPara("avaliar");
     }catch(er){aviso("Não consegui importar: "+(er.message||er))}finally{window.__cargaOcupada=false}
   });
