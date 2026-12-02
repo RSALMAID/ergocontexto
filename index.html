@@ -9600,12 +9600,34 @@ function cargaCad(tc,nome,pai,extra){
   if(r)return r;
   r={id:rid(),tipo:"cad",d:Object.assign({tc,nome:String(nome).trim(),pai:pai||""},extra||{})};regGravar(r);return r;
 }
-function cargaImportar(j){
+const cargaFile=x=>{const b=atob(x.dados.split(",")[1]),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return new File([u],x.nome,{type:"image/jpeg"})};
+async function cargaFotos(x,regId,prog){
+  const evs=[],porIdx={};
+  for(let i=0;i<(x.fotos||[]).length;i++){
+    prog&&prog(x.chave+": foto "+(i+1)+" de "+x.fotos.length);
+    const ev=await anexarEvidencia(cargaFile(x.fotos[i]),regId);ev.legenda=x.fotos[i].legenda||"";evs.push(ev);porIdx[i]=ev;
+  }
+  return {evs,porIdx};
+}
+async function cargaImportar(j,prog){
   if(!j||!Array.isArray(j.aeps))throw new Error("Arquivo inválido: não encontrei a lista de AEPs.");
-  const av=j.avaliador||(perfil&&perfil.nome)||"";let nA=0,nAc=0,pul=0;
+  const av=j.avaliador||(perfil&&perfil.nome)||"";let nA=0,nAc=0,pul=0,nF=0,nAv=0,falhaFoto=0;
   const pl=cargaCad("planta",j.planta||"Planta");
-  j.aeps.forEach(x=>{
-    if(regOf("aep").some(r=>r.d.cargaId===x.chave)){pul++;return}
+  for(const x of j.aeps){
+    const exist=regOf("aep").find(r=>r.d.cargaId===x.chave);
+    if(exist){
+      pul++;
+      if(exist.d.status==="rascunho"&&av&&exist.d.avaliadores!==av){exist.d.avaliadores=av;regGravar(exist);nAv++}
+      if(x.fotos&&x.fotos.length&&!(exist.d.evid||[]).length){
+        try{
+          const f=await cargaFotos(x,exist.id,prog);exist.d.evid=f.evs;regGravar(exist);nF+=f.evs.length;
+          regOf("acao").filter(a=>a.d.origemId===exist.id&&!(a.d.evid||[]).length).forEach(a=>{
+            const k=(x.riscos||[]).findIndex(r=>a.d.problema&&a.d.problema.indexOf((r.perigo||"")+": "+(r.caract||"").slice(0,40))===0);
+            const rk=(x.riscos||[])[k];if(rk&&rk.foto!==undefined&&f.porIdx[rk.foto]){a.d.evid=[f.porIdx[rk.foto]];regGravar(a)}});
+        }catch(e){falhaFoto++}
+      }
+      continue;
+    }
     const ar=cargaCad("area",x.area,pl.id,{nivel:"Área"});
     const st=cargaCad("area",x.setor,ar.id,{nivel:"Área"});
     const po=cargaCad("posto",x.posto,st.id);
@@ -9619,13 +9641,15 @@ function cargaImportar(j){
       realizada:(x.realizada||"")+((x.nota||[]).length?"\n\n"+x.nota.join("\n"):"")+(rk?"\n\nRiscos identificados na avaliação:\n"+rk:""),
       estrategias:x.estrategias||""};
     regGravar(r);nA++;
+    let f={evs:[],porIdx:{}};
+    if(x.fotos&&x.fotos.length){try{f=await cargaFotos(x,r.id,prog);d.evid=f.evs;regGravar(r);nF+=f.evs.length}catch(e){falhaFoto++}}
     (x.plano||[]).forEach(p=>{
       const k=(x.riscos||[])[p.i]||{};
       const a=novaAcao({origemId:r.id,postoId:po.id,problema:((k.perigo||"")+(k.caract?": "+k.caract:"")).slice(0,600),acao:p.acao,status:"proposta",responsavel:"",prioridade:k.classe==="Médio"?"2":k.classe==="Alto"?"3":"1"});
-      delete a.novo;regGravar(a);nAc++;
+      delete a.novo;if(k.foto!==undefined&&f.porIdx[k.foto])a.d.evid=[f.porIdx[k.foto]];regGravar(a);nAc++;
     });
-  });
-  return {nA,nAc,pul};
+  }
+  return {nA,nAc,pul,nF,nAv,falhaFoto};
 }
 function cargaCard(){
   if(typeof pode==="function"&&!pode("criar"))return "";
@@ -9636,14 +9660,16 @@ function cargaCard(){
   document.addEventListener("click",e=>{if(e.target.closest("[data-carga=abrir]")){const f=document.getElementById("cargaFile");if(f)f.click()}});
   document.addEventListener("change",async e=>{
     if(e.target.id!=="cargaFile")return;const f=e.target.files[0];e.target.value="";if(!f)return;
+    if(window.__cargaOcupada){aviso("Já existe uma importação em andamento. Aguarde terminar.");return}
+    window.__cargaOcupada=true;
     try{
       const j=JSON.parse(await f.text());
       const n=(j.aeps||[]).length;
       if(!confirm("Importar "+n+" AEP(s) para esta conta?\nAs AEPs entram como rascunho e as ações como não iniciadas."))return;
-      const r=cargaImportar(j);
-      aviso("Importado: "+r.nA+" AEP(s), "+r.nAc+" ação(ões)"+(r.pul?"; "+r.pul+" já existia(m)":"")+".");
+      const r=await cargaImportar(j,t=>aviso("Importando… "+t));
+      aviso("Importado: "+r.nA+" AEP(s), "+r.nAc+" ação(ões), "+r.nF+" foto(s)"+(r.pul?"; "+r.pul+" já existia(m)":"")+(r.nAv?"; avaliador atualizado em "+r.nAv:"")+(r.falhaFoto?"; fotos não enviadas em "+r.falhaFoto+" (verifique a conexão e importe de novo)":"")+".");
       irPara("avaliar");
-    }catch(er){aviso("Não consegui importar: "+(er.message||er))}
+    }catch(er){aviso("Não consegui importar: "+(er.message||er))}finally{window.__cargaOcupada=false}
   });
 })();
 const _renderAEP54=renderAEP;
